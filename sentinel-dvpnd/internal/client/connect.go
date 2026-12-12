@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net/netip"
 	"slices"
 	"time"
@@ -146,7 +147,7 @@ func (r *Runtime) connect(
 		nodeClient: dial.client,
 		session: Session{
 			NodeAddress: req.GetNode(),
-			Service:     dial.metadata.Service.Name.String(),
+			Service:     pickService(r.cfg.Services, node.Protocols, dial.metadata.Service.Name).String(),
 		},
 		streamClient: dial.stream,
 	}
@@ -736,4 +737,27 @@ func serviceEndpoint(hosts nodeHosts) (netip.Addr, error) {
 	}
 
 	return hosts.addrs[0], nil
+}
+
+// pickService chooses the protocol to connect with: the first of the client's own protocols, in
+// its configured order, that the node lists on chain. A node serving several protocols sets one
+// bit per protocol; a node serving one (or a client sharing none with it) gets the protocol its
+// metadata advertises, which is how every client chose before multi-protocol nodes.
+func pickService(preferred []string, protocols uint32, advertised service.Name) service.Name {
+	if bits.OnesCount32(protocols) < 2 {
+		return advertised
+	}
+
+	for _, text := range preferred {
+		name, err := service.ParseName(text)
+		if err != nil {
+			continue
+		}
+
+		if bit := name.Bit(); bit != 0 && protocols&bit != 0 {
+			return name
+		}
+	}
+
+	return advertised
 }

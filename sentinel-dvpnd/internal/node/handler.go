@@ -237,6 +237,11 @@ func (h *handler) OpenSession(
 		return nil, err
 	}
 
+	// A protocol this node does not serve is refused before admission, so nothing is charged.
+	if _, err := h.runtime.serverForPeer(req.Body.Peer); err != nil {
+		return nil, err
+	}
+
 	h.runtime.admitMu.Lock()
 	defer h.runtime.admitMu.Unlock()
 

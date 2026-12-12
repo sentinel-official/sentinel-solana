@@ -14,7 +14,6 @@ import (
 	"github.com/sentinel-official/sentinel-go-sdk/v3/auth"
 	"github.com/sentinel-official/sentinel-go-sdk/v3/nodeapi"
 	"github.com/sentinel-official/sentinel-go-sdk/v3/program"
-	"github.com/sentinel-official/sentinel-go-sdk/v3/service"
 	"github.com/sentinel-official/sentinel-go-sdk/v3/session"
 	"github.com/sentinel-official/sentinel-go-sdk/v3/voucher"
 	"github.com/sentinel-official/sentinel-programs/clients/go/dvpn"
@@ -377,7 +376,7 @@ func (r *Runtime) projectedSettled(ctx context.Context, position *Position) (uin
 
 	for i := range sessions {
 		sess := sessions[i]
-		if stats, err := r.service.PeerStats(ctx, service.PeerID(sess.PeerID)); err == nil {
+		if stats, err := r.peerStats(ctx, &sess); err == nil {
 			foldStats(&sess, stats, now)
 		}
 

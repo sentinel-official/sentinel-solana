@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -123,11 +124,28 @@ func (l *Loaded) ServiceDir(name service.Name) string {
 	return filepath.Join(l.Dir, name.String())
 }
 
+// SinglePlacement is where `name` would run on a node serving it alone (the pre-multi-protocol
+// names). Start-up uses it to clear leftovers after a node moves to several protocols.
+func (l *Loaded) SinglePlacement(name service.Name) service.Placement {
+	return l.placementFor(name, runtime.GOOS, false)
+}
+
 func (l *Loaded) derivePlacement(name service.Name, goos string) service.Placement {
+	return l.placementFor(name, goos, l.Role == RoleNode && l.Node != nil && l.Node.MultiService())
+}
+
+func (l *Loaded) placementFor(name service.Name, goos string, multi bool) service.Placement {
 	p := service.Placement{
 		Dir:       l.ServiceDir(name),
 		Interface: l.Tag.Interface(),
 		Table:     l.Tag.ObjectName(),
+	}
+
+	// Several protocols run side by side: each needs its own interface and firewall table.
+	// One protocol keeps the tag's names, so single-protocol nodes see no change.
+	if multi {
+		p.Interface = MultiInterface(l.Tag, name)
+		p.Table = l.Tag.ObjectName() + "-" + serviceCode(name)
 	}
 
 	if goos == "windows" {
@@ -535,7 +553,11 @@ func loadNode(loaded *Loaded) error {
 		return fmt.Errorf("validating %s: %w", path, err)
 	}
 
-	services, err := loadNodeService(loaded.Dir, cfg.Service)
+	if err := normalizeNodeServices(&cfg); err != nil {
+		return fmt.Errorf("validating %s: %w", path, err)
+	}
+
+	services, err := loadNodeServices(loaded.Dir, cfg.ServiceNames())
 	if err != nil {
 		return err
 	}
@@ -544,6 +566,160 @@ func loadNode(loaded *Loaded) error {
 	loaded.Services = services
 
 	return nil
+}
+
+// normalizeNodeServices checks `services` (known names, no repeats) and makes `service` the
+// primary, so everything that reads the single name (metadata, status) sees the first entry.
+func normalizeNodeServices(cfg *Node) error {
+	if len(cfg.Services) == 0 {
+		return nil
+	}
+
+	seen := make(map[service.Name]bool, len(cfg.Services))
+	for _, text := range cfg.Services {
+		name, err := service.ParseName(text)
+		if err != nil {
+			return fmt.Errorf("services: %w", err)
+		}
+
+		if seen[name] {
+			return fmt.Errorf("%w: services lists %s twice", validate.ErrInvalidConfig, name)
+		}
+
+		seen[name] = true
+	}
+
+	cfg.Service = cfg.Services[0]
+
+	return nil
+}
+
+// loadNodeServices loads each protocol's own config and, when there are several, checks that
+// no two tunnel protocols hand out addresses from overlapping subnets.
+func loadNodeServices(dir string, names []string) (map[service.Name]any, error) {
+	out := make(map[service.Name]any, len(names))
+	for _, text := range names {
+		one, err := loadNodeService(dir, text)
+		if err != nil {
+			return nil, err
+		}
+
+		for name, cfg := range one {
+			out[name] = cfg
+		}
+	}
+
+	if len(out) > 1 {
+		if err := checkAddressOverlap(out); err != nil {
+			return nil, err
+		}
+	}
+
+	return out, nil
+}
+
+// checkAddressOverlap rejects two protocols whose `addresses` subnets overlap: their peers
+// would get clashing tunnel addresses and routes.
+func checkAddressOverlap(services map[service.Name]any) error {
+	type owned struct {
+		name   service.Name
+		prefix netip.Prefix
+	}
+
+	var all []owned
+
+	for _, name := range sortedNames(services) {
+		for _, text := range addressesOf(services[name]) {
+			prefix, err := netip.ParsePrefix(text)
+			if err != nil {
+				return fmt.Errorf("%s addresses %q: %w", name, text, err)
+			}
+
+			for _, other := range all {
+				if other.prefix.Overlaps(prefix.Masked()) {
+					return fmt.Errorf(
+						"%w: %s addresses %s overlap %s addresses %s; give each protocol its own subnet",
+						validate.ErrInvalidConfig, name, prefix, other.name, other.prefix,
+					)
+				}
+			}
+
+			all = append(all, owned{name: name, prefix: prefix.Masked()})
+		}
+	}
+
+	return nil
+}
+
+// addressesOf reads a server config's `Addresses []string` (WireGuard, AmneziaWG, OpenVPN);
+// protocols without a tunnel subnet return nil.
+func addressesOf(cfg any) []string {
+	v := reflect.ValueOf(cfg)
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return nil
+		}
+
+		v = v.Elem()
+	}
+
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+
+	f := v.FieldByName("Addresses")
+	if !f.IsValid() || f.Kind() != reflect.Slice || f.Type().Elem().Kind() != reflect.String {
+		return nil
+	}
+
+	out := make([]string, f.Len())
+	for i := range out {
+		out[i] = f.Index(i).String()
+	}
+
+	return out
+}
+
+func sortedNames(services map[service.Name]any) []service.Name {
+	out := make([]service.Name, 0, len(services))
+	for name := range services {
+		out = append(out, name)
+	}
+
+	slices.Sort(out)
+
+	return out
+}
+
+// MultiInterface is the interface name `name` uses on a multi-protocol node: "dv", a two-letter
+// protocol code, "-", the tag. The longest tag (10 chars) gives 15, the Linux limit.
+func MultiInterface(tag instance.Tag, name service.Name) string {
+	return "dv" + serviceCode(name) + "-" + string(tag)
+}
+
+// serviceCode is a protocol's two-letter code in interface and table names.
+func serviceCode(name service.Name) string {
+	switch name.String() {
+	case "wireguard":
+		return "wg"
+	case "amneziawg":
+		return "aw"
+	case "v2ray":
+		return "v2"
+	case "xray":
+		return "xr"
+	case "openvpn":
+		return "ov"
+	case "hysteria2":
+		return "hy"
+	default:
+		text := name.String()
+		if len(text) >= 2 {
+			return text[:2]
+		}
+
+		return text + "x"
+	}
 }
 
 func loadNodeService(dir, text string) (map[service.Name]any, error) {

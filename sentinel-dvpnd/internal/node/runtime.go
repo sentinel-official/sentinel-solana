@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -71,6 +72,7 @@ type Runtime struct {
 	enforcers       map[string]session.Enforcer
 	events          *eventHub
 	iface           string
+	ifaces          []string
 	ipLimiter       *api.Limiter
 	log             zerolog.Logger
 	metadata        *auth.SignedMessageCache[nodeapi.Metadata]
@@ -80,12 +82,13 @@ type Runtime struct {
 	nonces          *ttlcache.Cache[auth.Nonce, struct{}]
 	owner           solana.PublicKey
 	placement       func(name service.Name) service.Placement
+	singlePlacement func(name service.Name) service.Placement
 	privateKey      solana.PrivateKey
 	programClient   *program.Client
 	remover         leftover.InterfaceRemover
 	sender          *tx.Sender
 	serverCleanup   serverCleanupFunc
-	service         service.Server
+	services        []service.Server
 	signer          solana.PublicKey
 	signerLimiter   *api.Limiter
 	speed           nodeapi.Bandwidth
@@ -112,7 +115,7 @@ func (r *Runtime) Jobs() []worker.Job {
 		{
 			Interval: syncConfigInterval,
 			Name:     "sync_config",
-			Run:      r.syncConfig,
+			Run:      r.syncConfigWithRetry,
 		},
 		{
 			Interval: refreshMetadataInterval,
@@ -160,7 +163,9 @@ func (r *Runtime) Register(registrar grpc.ServiceRegistrar) {
 func (r *Runtime) Serve(ctx context.Context) error {
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.Go(func() error { return r.apiServer.Serve(groupCtx) })
-	group.Go(func() error { return r.waitService(groupCtx) })
+	for _, srv := range r.services {
+		group.Go(func() error { return r.waitService(groupCtx, srv) })
+	}
 
 	if r.cfg.HandshakeDNS.Enabled {
 		group.Go(func() error {
@@ -194,8 +199,8 @@ func (r *Runtime) Start(ctx context.Context) (err error) {
 		return err
 	}
 
-	if err := r.service.Start(ctx); err != nil {
-		return fmt.Errorf("starting service: %w", err)
+	if err := r.startServices(ctx); err != nil {
+		return err
 	}
 
 	if err := r.reloadSessions(ctx); err != nil {
@@ -220,7 +225,14 @@ func (r *Runtime) Start(ctx context.Context) (err error) {
 }
 
 func (r *Runtime) Stop(ctx context.Context) error {
-	err := r.service.Stop(ctx)
+	var errs []error
+	for _, srv := range r.services {
+		if err := srv.Stop(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", srv.Name(), err))
+		}
+	}
+
+	err := errors.Join(errs...)
 	r.nonces.Stop()
 
 	if r.ipLimiter != nil {
@@ -255,17 +267,23 @@ func (r *Runtime) clearLeftovers(ctx context.Context) error {
 		p := r.placement(name)
 		dirs = append(dirs, p.ToolDir)
 
-		if name == r.service.Name() {
+		// A protocol this node does not run: clear what it may have left under either naming
+		// (single-protocol and multi-protocol), so moving between the two leaves nothing behind.
+		if r.serverFor(name) != nil {
 			continue
 		}
 
-		err := r.serverCleanup(ctx, name, p)
-		if err != nil && !errors.Is(err, service.ErrUnknownName) {
-			errs = append(errs, fmt.Errorf("clearing %s leftovers: %w", name, err))
+		for _, placement := range r.placementsOf(name) {
+			err := r.serverCleanup(ctx, name, placement)
+			if err != nil && !errors.Is(err, service.ErrUnknownName) {
+				errs = append(errs, fmt.Errorf("clearing %s leftovers: %w", name, err))
+			}
 		}
 	}
 
-	errs = append(errs, leftover.RemoveCopies(dirs, r.iface), r.remover.RemoveInterface(ctx, r.iface))
+	for _, iface := range r.ifaces {
+		errs = append(errs, leftover.RemoveCopies(dirs, iface), r.remover.RemoveInterface(ctx, iface))
+	}
 
 	return errors.Join(errs...)
 }
@@ -277,12 +295,65 @@ func (r *Runtime) registerRoutes() {
 }
 
 func (r *Runtime) stopService(ctx context.Context) {
-	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serviceStopTimeout)
-	defer cancel()
+	r.stopServices(ctx, r.services)
+}
 
-	if err := r.service.Stop(stopCtx); err != nil {
-		r.log.Warn().Err(err).Msg("stopping service after failed start")
+// stopServices stops `servers` (best effort, each with the stop timeout) after a failed start.
+func (r *Runtime) stopServices(ctx context.Context, servers []service.Server) {
+	for _, srv := range servers {
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serviceStopTimeout)
+		if err := srv.Stop(stopCtx); err != nil {
+			r.log.Warn().Err(err).Str("service", srv.Name().String()).Msg("stopping service after failed start")
+		}
+
+		cancel()
 	}
+}
+
+// startServices starts every protocol, primary first. If one fails, the ones already started
+// are stopped and the error names the protocol that failed.
+func (r *Runtime) startServices(ctx context.Context) error {
+	for i, srv := range r.services {
+		if err := srv.Start(ctx); err != nil {
+			r.stopServices(ctx, r.services[:i])
+
+			return fmt.Errorf("starting %s service: %w", srv.Name(), err)
+		}
+	}
+
+	return nil
+}
+
+// primary is the protocol metadata advertises and old clients connect to.
+func (r *Runtime) primary() service.Server {
+	return r.services[0]
+}
+
+// serverFor is the running server for `name`, or nil when this node does not serve it.
+func (r *Runtime) serverFor(name service.Name) service.Server {
+	for _, srv := range r.services {
+		if srv.Name() == name {
+			return srv
+		}
+	}
+
+	return nil
+}
+
+// placementsOf lists every placement `name` could have used here: the current one and, when it
+// differs, the single-protocol one.
+func (r *Runtime) placementsOf(name service.Name) []service.Placement {
+	current := r.placement(name)
+	if r.singlePlacement == nil {
+		return []service.Placement{current}
+	}
+
+	single := r.singlePlacement(name)
+	if single == current {
+		return []service.Placement{current}
+	}
+
+	return []service.Placement{current, single}
 }
 
 func (r *Runtime) syncChain(ctx context.Context) error {
@@ -308,17 +379,19 @@ func (r *Runtime) syncChain(ctx context.Context) error {
 	return nil
 }
 
-func (r *Runtime) waitService(ctx context.Context) error {
-	err := r.service.Wait(ctx)
+// waitService returns when `srv` exits. Any protocol exiting on its own ends Serve, so the node
+// stops (and its supervisor restarts it) rather than run on silently without that protocol.
+func (r *Runtime) waitService(ctx context.Context, srv service.Server) error {
+	err := srv.Wait(ctx)
 	switch {
 	case err != nil && errors.Is(err, context.Canceled):
 		return nil
 	case err != nil:
-		return fmt.Errorf("service exited: %w", err)
+		return fmt.Errorf("%s service exited: %w", srv.Name(), err)
 	case ctx.Err() != nil:
 		return nil //nolint:nilerr
 	default:
-		return fmt.Errorf("service wait: %w", service.ErrProcessExited)
+		return fmt.Errorf("%s service wait: %w", srv.Name(), service.ErrProcessExited)
 	}
 }
 
@@ -362,9 +435,16 @@ func New(
 		return nil, fmt.Errorf("creating api server: %w", err)
 	}
 
-	srv, err := newService(loaded, log)
+	servers, err := newServices(loaded, log)
 	if err != nil {
 		return nil, err
+	}
+
+	ifaces := []string{loaded.Tag.Interface()}
+	for _, srv := range servers {
+		if iface := loaded.Placement(srv.Name()).Interface; !slices.Contains(ifaces, iface) {
+			ifaces = append(ifaces, iface)
+		}
 	}
 
 	r := &Runtime{
@@ -377,17 +457,19 @@ func New(
 		enforcers:       map[string]session.Enforcer{},
 		events:          newEventHub(),
 		iface:           loaded.Tag.Interface(),
+		ifaces:          ifaces,
 		log:             log,
 		metrics:         metrics,
 		nonces:          auth.NewNonceCache(auth.RequestNonceWindow),
 		owner:           owner,
 		placement:       loaded.Placement,
+		singlePlacement: loaded.SinglePlacement,
 		privateKey:      privateKey,
 		programClient:   programClient,
 		remover:         leftover.NewRemover(),
 		sender:          sender,
 		serverCleanup:   service.CleanupServer,
-		service:         srv,
+		services:        servers,
 		signer:          privateKey.PublicKey(),
 		voucherRequests: map[string]voucherRequestState{},
 	}
@@ -396,18 +478,26 @@ func New(
 	return r, nil
 }
 
-func newService(loaded *config.Loaded, log zerolog.Logger) (service.Server, error) {
-	name, err := service.ParseName(loaded.Node.Service)
-	if err != nil {
-		return nil, fmt.Errorf("parsing node service: %w", err)
+// newServices builds a server for every protocol the node serves, primary first.
+func newServices(loaded *config.Loaded, log zerolog.Logger) ([]service.Server, error) {
+	names := loaded.Node.ServiceNames()
+	out := make([]service.Server, 0, len(names))
+
+	for _, text := range names {
+		name, err := service.ParseName(text)
+		if err != nil {
+			return nil, fmt.Errorf("parsing node service: %w", err)
+		}
+
+		srv, err := service.NewServer(name, loaded.Services[name], loaded.Placement(name), log.With().Str("service", text).Logger())
+		if err != nil {
+			return nil, fmt.Errorf("constructing %s service: %w", name, err)
+		}
+
+		out = append(out, srv)
 	}
 
-	srv, err := service.NewServer(name, loaded.Services[name], loaded.Placement(name), log)
-	if err != nil {
-		return nil, fmt.Errorf("constructing %s service: %w", name, err)
-	}
-
-	return srv, nil
+	return out, nil
 }
 
 func parseID(raw string) ([32]uint8, error) {

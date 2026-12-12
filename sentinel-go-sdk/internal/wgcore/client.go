@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -121,7 +122,7 @@ func (c *Client[E]) Start(ctx context.Context, host string, resp service.PeerRes
 
 	data := clientTemplateData[E]{
 		Addresses:        p.Addresses,
-		AllowedIPs:       allowedIPs(runtime.GOOS),
+		AllowedIPs:       allowedIPsExcluding(runtime.GOOS, c.nodeAddrs(ctx, host)),
 		Endpoint:         net.JoinHostPort(host, strconv.Itoa(int(p.Port))),
 		Extensions:       p.Extensions,
 		KeepaliveSeconds: persistentKeepaliveSeconds,
@@ -256,6 +257,90 @@ func allowedIPs(goos string) string {
 	}
 
 	return "0.0.0.0/0, ::/0"
+}
+
+// nodeLookupTimeout bounds the lookup of a node host given by name.
+const nodeLookupTimeout = 5 * time.Second
+
+// nodeAddrs returns the node host's addresses, so traffic to the node itself (its API: vouchers,
+// session status, the final close) goes around the tunnel. Through the tunnel it would leave the
+// node aimed at the node's own public address, which a host behind 1:1 NAT (GCP and many clouds)
+// cannot reach: vouchers and the close then time out. A lookup failure only costs that bypass.
+func (c *Client[E]) nodeAddrs(ctx context.Context, host string) []netip.Addr {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{addr.Unmap()}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, nodeLookupTimeout)
+	defer cancel()
+
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		c.log.Warn().Err(err).Str("host", host).Msg("node host lookup failed; node traffic stays in the tunnel")
+
+		return nil
+	}
+
+	for i := range addrs {
+		addrs[i] = addrs[i].Unmap()
+	}
+
+	return addrs
+}
+
+// allowedIPsExcluding is allowedIPs with each excluded address carved out: the remainder of a
+// prefix after removing one address is the sibling prefix at every bit below the prefix length.
+func allowedIPsExcluding(goos string, exclude []netip.Addr) string {
+	prefixes := make([]netip.Prefix, 0, 4)
+	for _, s := range strings.Split(allowedIPs(goos), ", ") {
+		prefixes = append(prefixes, netip.MustParsePrefix(s))
+	}
+
+	for _, addr := range exclude {
+		if !addr.IsValid() {
+			continue
+		}
+
+		next := make([]netip.Prefix, 0, len(prefixes)+addr.BitLen())
+		for _, p := range prefixes {
+			if !p.Contains(addr) {
+				next = append(next, p)
+
+				continue
+			}
+
+			next = append(next, subtractAddr(p, addr)...)
+		}
+
+		prefixes = next
+	}
+
+	out := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		out[i] = p.String()
+	}
+
+	return strings.Join(out, ", ")
+}
+
+// subtractAddr returns p without addr (addr must be in p), as the sibling of addr's branch at each
+// prefix length from p.Bits()+1 to the full address length.
+func subtractAddr(p netip.Prefix, addr netip.Addr) []netip.Prefix {
+	out := make([]netip.Prefix, 0, addr.BitLen()-p.Bits())
+	raw := addr.AsSlice()
+
+	for bits := p.Bits() + 1; bits <= addr.BitLen(); bits++ {
+		sibling := make([]byte, len(raw))
+		copy(sibling, raw)
+
+		bit := bits - 1
+		sibling[bit/8] ^= 0x80 >> (bit % 8)
+
+		a, _ := netip.AddrFromSlice(sibling)
+		out = append(out, netip.PrefixFrom(a, bits).Masked())
+	}
+
+	return out
 }
 
 func downAfterFailedStart(ctx context.Context, r runner, conf string) {

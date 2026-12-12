@@ -46,7 +46,7 @@ func (r *Runtime) buildMetadata(ctx context.Context) (nodeapi.Metadata, error) {
 		},
 		ProgramID:  r.programClient.ProgramID,
 		SDKVersion: version.SDK(),
-		Service:    r.service.Metadata(),
+		Service:    r.primary().Metadata(),
 		Settlement: r.buildSettlement(node),
 		Version:    auth.MetadataVersion,
 	}

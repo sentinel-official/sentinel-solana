@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"time"
 
 	"github.com/solana-foundation/solana-go/v2"
 
@@ -143,7 +144,9 @@ func SetInterfaceRemover(r *Runtime, remover leftover.InterfaceRemover) { r.remo
 
 func SetServerCleanup(r *Runtime, cleanup serverCleanupFunc) { r.serverCleanup = cleanup }
 
-func SetService(r *Runtime, srv service.Server) { r.service = srv }
+func SetService(r *Runtime, srv service.Server) { r.services = []service.Server{srv} }
+
+func SetServices(r *Runtime, servers ...service.Server) { r.services = servers }
 
 func SetVoucherRequestSentUnix(r *Runtime, topic string, unix int64) {
 	r.mu.Lock()
@@ -171,3 +174,13 @@ func SyncConfig(ctx context.Context, r *Runtime) error { return r.syncConfig(ctx
 func SyncPositions(ctx context.Context, r *Runtime) error { return r.syncPositions(ctx) }
 
 func SyncUsage(ctx context.Context, r *Runtime) error { return r.syncUsage(ctx) }
+
+func ProtocolMask(names []string) (uint32, error) { return protocolMask(names) }
+
+func ServerOf(r *Runtime, sess *Session) service.Server { return r.serverOf(sess) }
+
+func StartServices(ctx context.Context, r *Runtime) error { return r.startServices(ctx) }
+
+func RetryAfter(ctx context.Context, delays []time.Duration, fn func(context.Context) error, onRetry func(error, time.Duration)) error {
+	return retryAfter(ctx, delays, fn, onRetry)
+}

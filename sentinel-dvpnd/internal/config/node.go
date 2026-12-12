@@ -18,8 +18,25 @@ type Node struct {
 	Prices       Prices       `toml:"prices"`
 	Redeem       Redeem       `toml:"redeem"`
 	Service      string       `default:"wireguard"  toml:"service"                            validate:"required"`
+	Services     []string     `toml:"services"`
 	Sessions     Sessions     `toml:"sessions"`
 	Speedtest    Speedtest    `toml:"speedtest"`
+}
+
+// ServiceNames is every protocol the node serves, primary first. A config without `services`
+// serves `service` alone, exactly as before multi-protocol nodes; with `services`, the list
+// is authoritative and its first entry is the primary (the one metadata advertises).
+func (n *Node) ServiceNames() []string {
+	if len(n.Services) == 0 {
+		return []string{n.Service}
+	}
+
+	return n.Services
+}
+
+// MultiService reports whether the node serves more than one protocol at once.
+func (n *Node) MultiService() bool {
+	return len(n.ServiceNames()) > 1
 }
 
 func (n *Node) SetDefaults() {

@@ -185,7 +185,7 @@ func (r *Runtime) syncUsage(ctx context.Context) error {
 		rxCounter, txCounter := sess.RxCounter, sess.TxCounter
 
 		var rxDelta, txDelta uint64
-		if stats, err := r.service.PeerStats(ctx, service.PeerID(sess.PeerID)); err == nil {
+		if stats, err := r.peerStats(ctx, sess); err == nil {
 			rxDelta, txDelta = foldStats(sess, stats, now)
 		} else {
 			r.log.Warn().Err(err).Str("session", sess.ID).Msg("reading peer stats")

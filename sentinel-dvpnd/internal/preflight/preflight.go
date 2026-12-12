@@ -201,12 +201,23 @@ func checkRole(ctx context.Context, loaded *config.Loaded, programClient *progra
 
 	switch loaded.Role {
 	case config.RoleNode:
-		name, err := service.ParseName(loaded.Node.Service)
-		if err != nil {
-			checks = append(checks, newCheck("service_binaries", err))
-		} else {
+		// Every protocol the node serves; a single-protocol node keeps its unsuffixed hook check names.
+		names := loaded.Node.ServiceNames()
+		for _, text := range names {
+			name, err := service.ParseName(text)
+			if err != nil {
+				checks = append(checks, newCheck("service_binaries", err))
+
+				continue
+			}
+
+			suffix := ""
+			if len(names) > 1 {
+				suffix = "_" + name.String()
+			}
+
 			checks = append(checks, newCheck("service_binaries_"+name.String(), checkBinaries(name)))
-			checks = append(checks, hookChecks(ctx, service.PreflightServer, name, loaded.Services[name], "")...)
+			checks = append(checks, hookChecks(ctx, service.PreflightServer, name, loaded.Services[name], suffix)...)
 		}
 
 		checks = append(checks, newCheck("api_port", checkPortFree(ctx, loaded.Node.API.Port)))

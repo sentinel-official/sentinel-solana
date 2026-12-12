@@ -3,6 +3,7 @@ package wgcore_test
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -46,6 +47,46 @@ func TestAllowedIPs(t *testing.T) {
 	require.Equal(t, "0.0.0.0/0, ::/0", wgcore.AllowedIPs("linux"))
 	require.Equal(t, "0.0.0.0/0, ::/0", wgcore.AllowedIPs("darwin"))
 	require.Equal(t, "0.0.0.0/1, 128.0.0.0/1, ::/1, 8000::/1", wgcore.AllowedIPs("windows"))
+}
+
+// The node's own address leaves the tunnel; every other address stays in it, covered exactly once.
+func TestAllowedIPsExcluding(t *testing.T) {
+	t.Parallel()
+
+	node4 := netip.MustParseAddr("34.123.229.145")
+	node6 := netip.MustParseAddr("2001:db8::7")
+	probes := []string{"0.0.0.0", "1.1.1.1", "34.123.229.144", "34.123.229.146", "255.255.255.255", "10.0.0.1",
+		"::1", "2001:db8::6", "2001:db8::8", "ffff::1", "2606:4700::1111"}
+
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		got := wgcore.AllowedIPsExcluding(goos, []netip.Addr{node4, node6})
+
+		var prefixes []netip.Prefix
+		for _, s := range strings.Split(got, ", ") {
+			prefixes = append(prefixes, netip.MustParsePrefix(s))
+		}
+
+		cover := func(a netip.Addr) int {
+			n := 0
+			for _, p := range prefixes {
+				if p.Contains(a) {
+					n++
+				}
+			}
+
+			return n
+		}
+
+		require.Equal(t, 0, cover(node4), goos)
+		require.Equal(t, 0, cover(node6), goos)
+
+		for _, s := range probes {
+			require.Equal(t, 1, cover(netip.MustParseAddr(s)), "%s %s", goos, s)
+		}
+	}
+
+	require.Equal(t, wgcore.AllowedIPs("linux"), wgcore.AllowedIPsExcluding("linux", nil))
+	require.Len(t, strings.Split(wgcore.AllowedIPsExcluding("linux", []netip.Addr{node4}), ", "), 32+1)
 }
 
 func TestClient_Cleanup_DownsAndRemovesConf(t *testing.T) {

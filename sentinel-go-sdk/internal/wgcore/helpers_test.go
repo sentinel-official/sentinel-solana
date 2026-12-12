@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -216,7 +217,10 @@ func requireClientConf(t *testing.T, raw, privateKey, serverKey, endpoint string
 	require.Contains(t, raw, "MTU = 1420\n")
 	require.Contains(t, raw, "PublicKey = "+serverKey+"\n")
 	require.Contains(t, raw, "Endpoint = "+endpoint+"\n")
-	require.Contains(t, raw, "AllowedIPs = "+wgcore.AllowedIPs(runtime.GOOS)+"\n")
+	// The node's own address stays out of the tunnel (its API must not hairpin through it).
+	host, _, err := net.SplitHostPort(endpoint)
+	require.NoError(t, err)
+	require.Contains(t, raw, "AllowedIPs = "+wgcore.AllowedIPsExcluding(runtime.GOOS, []netip.Addr{netip.MustParseAddr(host)})+"\n")
 	require.Contains(t, raw, "PersistentKeepalive = 25\n")
 	require.NotContains(t, raw, "DNS")
 }

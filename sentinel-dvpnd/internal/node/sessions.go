@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/avast/retry-go/v4"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"github.com/sentinel-official/sentinel-go-sdk/v3/api"
 	"github.com/sentinel-official/sentinel-go-sdk/v3/nodeapi"
 	"github.com/sentinel-official/sentinel-go-sdk/v3/service"
 	"github.com/sentinel-official/sentinel-go-sdk/v3/session"
@@ -50,7 +53,7 @@ func (r *Runtime) closeSession(ctx context.Context, sess *Session, reason string
 		return nil
 	}
 
-	if err := r.removePeer(ctx, service.PeerID(sess.PeerID), sess.ID); err != nil {
+	if err := r.removePeer(ctx, sess); err != nil {
 		return err
 	}
 
@@ -123,7 +126,12 @@ func (r *Runtime) openSession(
 	admitted *admission,
 	peer nodeapi.PeerRequest,
 ) (*Session, nodeapi.PeerResponse, error) {
-	response, err := r.service.AddPeer(ctx, peer)
+	srv, err := r.serverForPeer(peer)
+	if err != nil {
+		return nil, nodeapi.PeerResponse{}, err
+	}
+
+	response, err := srv.AddPeer(ctx, peer)
 	if err != nil {
 		return nil, nodeapi.PeerResponse{}, fmt.Errorf("adding peer: %w", err)
 	}
@@ -134,7 +142,7 @@ func (r *Runtime) openSession(
 		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 		defer cancel()
 
-		return r.removePeer(rollbackCtx, response.ID, id)
+		return r.removePeerFrom(rollbackCtx, srv, response.ID, id)
 	}
 
 	if admitted.voucher != nil && admitted.voucher.Cumulative > admitted.position.Cumulative {
@@ -157,7 +165,7 @@ func (r *Runtime) openSession(
 	}
 
 	var peerResponse []byte
-	if _, ok := r.service.(service.PeerRestorer); ok {
+	if _, ok := srv.(service.PeerRestorer); ok {
 		peerResponse, err = json.Marshal(response)
 		if err != nil {
 			if rollbackErr := rollbackPeer(); rollbackErr != nil {
@@ -251,7 +259,12 @@ func (r *Runtime) reloadSession(ctx context.Context, sess *Session) error {
 		return fmt.Errorf("unmarshaling stored peer request: %w", err)
 	}
 
-	if restorer, ok := r.service.(service.PeerRestorer); ok {
+	srv := r.serverOf(sess)
+	if srv == nil {
+		return fmt.Errorf("%w: session protocol %s is no longer served", errNoServerForSession, peer.Name)
+	}
+
+	if restorer, ok := srv.(service.PeerRestorer); ok {
 		if len(sess.PeerResponse) == 0 {
 			return errMissingPeerResponse
 		}
@@ -265,7 +278,7 @@ func (r *Runtime) reloadSession(ctx context.Context, sess *Session) error {
 			return fmt.Errorf("restoring peer: %w", err)
 		}
 	} else {
-		response, err := r.service.AddPeer(ctx, peer)
+		response, err := srv.AddPeer(ctx, peer)
 		if err != nil {
 			return fmt.Errorf("adding peer: %w", err)
 		}
@@ -323,8 +336,19 @@ func (r *Runtime) reloadSessions(ctx context.Context) error {
 	return nil
 }
 
-func (r *Runtime) removePeer(ctx context.Context, id service.PeerID, sessionID string) error {
-	attempt := func() error { return r.service.RemovePeer(ctx, id) }
+// removePeer removes the session's peer from the protocol server that holds it.
+func (r *Runtime) removePeer(ctx context.Context, sess *Session) error {
+	srv := r.serverOf(sess)
+	if srv == nil {
+		// The protocol is no longer served: its server, and so the peer, is already gone.
+		return nil
+	}
+
+	return r.removePeerFrom(ctx, srv, service.PeerID(sess.PeerID), sess.ID)
+}
+
+func (r *Runtime) removePeerFrom(ctx context.Context, srv service.Server, id service.PeerID, sessionID string) error {
+	attempt := func() error { return srv.RemovePeer(ctx, id) }
 
 	warn := func(_ uint, err error) {
 		r.log.Warn().Err(err).Str("session", sessionID).Msg("removing peer; will retry")
@@ -366,7 +390,7 @@ func (r *Runtime) replaceSubjectSessionsLocked(ctx context.Context, subject stri
 			return fmt.Errorf("settling session %s: %w", sess.ID, err)
 		}
 
-		err := r.service.RemovePeer(ctx, service.PeerID(sess.PeerID))
+		err := r.removePeerOnce(ctx, sess)
 		if err == nil {
 			err = r.markClosed(ctx, sess, nodeapi.ReasonReplaced, now)
 		}
@@ -383,7 +407,7 @@ func (r *Runtime) settleSession(ctx context.Context, sess *Session, reason strin
 	next := *sess
 
 	next.CloseReason = reason
-	if stats, err := r.service.PeerStats(ctx, service.PeerID(sess.PeerID)); err == nil {
+	if stats, err := r.peerStats(ctx, sess); err == nil {
 		foldStats(&next, stats, now)
 	}
 
@@ -444,4 +468,66 @@ func (r *Runtime) settleSession(ctx context.Context, sess *Session, reason strin
 	}
 
 	return nil
+}
+
+// ─── Protocol routing ───
+
+var errNoServerForSession = errors.New("no server for session")
+
+// serverForPeer is the server for a new peer's protocol. A protocol this node does not serve is
+// a bad request: the client asked for something the on-chain listing does not offer.
+func (r *Runtime) serverForPeer(peer nodeapi.PeerRequest) (service.Server, error) {
+	if srv := r.serverFor(peer.Name); srv != nil {
+		return srv, nil
+	}
+
+	return nil, &api.Error{
+		Code:       api.CodeBadRequest,
+		HTTPStatus: http.StatusBadRequest,
+		Message:    fmt.Sprintf("this node does not serve %s; it serves %s", peer.Name, strings.Join(r.serviceNames(), ", ")),
+	}
+}
+
+// serverOf is the server holding `sess`'s peer, read from the stored peer request's protocol.
+// A row without a readable protocol belongs to the primary (every row written before several
+// protocols could run). Nil when the session's protocol is no longer served.
+func (r *Runtime) serverOf(sess *Session) service.Server {
+	var stored struct {
+		Name service.Name `json:"type"`
+	}
+
+	if len(sess.PeerRequest) == 0 || json.Unmarshal(sess.PeerRequest, &stored) != nil || stored.Name == "" {
+		return r.primary()
+	}
+
+	return r.serverFor(stored.Name)
+}
+
+func (r *Runtime) peerStats(ctx context.Context, sess *Session) (service.PeerStats, error) {
+	srv := r.serverOf(sess)
+	if srv == nil {
+		return service.PeerStats{}, errNoServerForSession
+	}
+
+	return srv.PeerStats(ctx, service.PeerID(sess.PeerID))
+}
+
+// removePeerOnce removes the session's peer without retries; a protocol no longer served has
+// nothing to remove.
+func (r *Runtime) removePeerOnce(ctx context.Context, sess *Session) error {
+	srv := r.serverOf(sess)
+	if srv == nil {
+		return nil
+	}
+
+	return srv.RemovePeer(ctx, service.PeerID(sess.PeerID))
+}
+
+func (r *Runtime) serviceNames() []string {
+	out := make([]string, 0, len(r.services))
+	for _, srv := range r.services {
+		out = append(out, srv.Name().String())
+	}
+
+	return out
 }

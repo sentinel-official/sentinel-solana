@@ -1,6 +1,8 @@
 package wgcore
 
 import (
+	"net/netip"
+
 	"github.com/rs/zerolog"
 
 	"github.com/sentinel-official/sentinel-go-sdk/v3/service"
@@ -9,6 +11,10 @@ import (
 var ErrNameFileEmpty = errNameFileEmpty
 
 func AllowedIPs(goos string) string { return allowedIPs(goos) }
+
+func AllowedIPsExcluding(goos string, exclude []netip.Addr) string {
+	return allowedIPsExcluding(goos, exclude)
+}
 
 func ClientPrivateKey[E service.Validator](c *Client[E]) string { return c.privateKey }
 
