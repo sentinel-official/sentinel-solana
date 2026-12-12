@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"time"
 
 	"github.com/solana-foundation/solana-go/v2"
 
@@ -110,6 +111,14 @@ func OpenSession(
 }
 
 func Publish(r *Runtime, topic string, frame []byte) { r.events.publish(topic, frame) }
+
+// SetRedeemRetryDelays replaces the waits of a redeem pass and returns a function that restores them.
+func SetRedeemRetryDelays(delays []time.Duration) func() {
+	old := redeemRetryDelays
+	redeemRetryDelays = delays
+
+	return func() { redeemRetryDelays = old }
+}
 
 func Redeem(ctx context.Context, r *Runtime) error { return r.redeem(ctx) }
 

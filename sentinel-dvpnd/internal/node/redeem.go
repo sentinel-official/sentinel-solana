@@ -28,6 +28,38 @@ const (
 
 var errMissingTreasury = errors.New("missing treasury")
 
+// redeemRetryDelays: the waits one redeem pass may spend, in total, on an RPC that rate limits the
+// node or fails (a public RPC counts over 10 s windows). What is still refused after that is left
+// for the next pass.
+//
+//nolint:gochecknoglobals // a var so tests can change it
+var redeemRetryDelays = []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 30 * time.Second}
+
+// redeemBackoff hands out the waits of one redeem pass. They are not renewed on success, so a pass
+// is bounded.
+type redeemBackoff struct {
+	delays []time.Duration
+}
+
+// wait sleeps for the next delay. It is false when the delays are used up or ctx ends.
+func (b *redeemBackoff) wait(ctx context.Context) bool {
+	if len(b.delays) == 0 {
+		return false
+	}
+
+	timer := time.NewTimer(b.delays[0])
+	defer timer.Stop()
+
+	b.delays = b.delays[1:]
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 type redeemGroup struct {
 	key          string
 	kind         program.BatchKind
@@ -229,8 +261,15 @@ func (r *Runtime) redeem(ctx context.Context) error {
 	groups, unredeemed := r.groupDuePositions(ctx, positions, skip, time.Now().Unix())
 	r.metrics.unredeemedBaseUnits.Set(float64(unredeemed))
 
+	backoff := &redeemBackoff{delays: redeemRetryDelays}
+
 	for _, group := range groups {
-		r.redeemBatches(ctx, group)
+		if err := r.redeemBatches(ctx, group, backoff); err != nil {
+			// Every further transaction would be refused too, and would keep the limit tripped.
+			r.log.Warn().Err(err).Msg("rpc unavailable; the remaining redemptions wait for the next pass")
+
+			return nil
+		}
 	}
 
 	if err := r.sweepFees(ctx); err != nil {
@@ -240,7 +279,33 @@ func (r *Runtime) redeem(ctx context.Context) error {
 	return nil
 }
 
-func (r *Runtime) redeemBatch(ctx context.Context, group *redeemGroup, subjects []solana.PublicKey) error {
+// sendRedeem sends one redemption. While the RPC is rate limiting or failing it sends the same batch
+// again after a wait, as long as the pass has waits left. Sending twice cannot pay twice: a voucher
+// claim is a cumulative total. (An unknown outcome is an IndeterminateError, which is not resent.)
+func (r *Runtime) sendRedeem(
+	ctx context.Context,
+	instruction solana.Instruction,
+	units uint32,
+	backoff *redeemBackoff,
+) (*tx.Receipt, error) {
+	for {
+		receipt, err := r.sender.Send(
+			ctx, r.privateKey, []solana.Instruction{instruction}, tx.WithLabel(redeemLabel), tx.WithComputeUnitLimit(units),
+		)
+		if err == nil || !errors.Is(err, tx.ErrRPCTransient) || !backoff.wait(ctx) {
+			return receipt, err //nolint:wrapcheck
+		}
+
+		r.log.Info().Err(err).Msg("rpc unavailable; sending the redemption again")
+	}
+}
+
+func (r *Runtime) redeemBatch(
+	ctx context.Context,
+	group *redeemGroup,
+	subjects []solana.PublicKey,
+	backoff *redeemBackoff,
+) error {
 	instruction, err := r.buildRedeemInstruction(group, subjects)
 	if err != nil {
 		return err
@@ -251,9 +316,7 @@ func (r *Runtime) redeemBatch(ctx context.Context, group *redeemGroup, subjects 
 		units += paymaster.FeeTransferComputeUnits
 	}
 
-	receipt, sendErr := r.sender.Send(
-		ctx, r.privateKey, []solana.Instruction{instruction}, tx.WithLabel(redeemLabel), tx.WithComputeUnitLimit(units),
-	)
+	receipt, sendErr := r.sendRedeem(ctx, instruction, units, backoff)
 	now := time.Now().Unix()
 	row := Redemption{
 		Kind:     group.key,
@@ -316,7 +379,10 @@ func (r *Runtime) redeemBatch(ctx context.Context, group *redeemGroup, subjects 
 	return nil
 }
 
-func (r *Runtime) redeemBatches(ctx context.Context, group *redeemGroup) {
+// redeemBatches redeems a group. A batch the program refuses is sent again one position at a time,
+// so one bad position cannot hold up the rest; a batch the RPC refuses is not, because splitting it
+// only multiplies the calls. It returns an error when the RPC stays unavailable.
+func (r *Runtime) redeemBatches(ctx context.Context, group *redeemGroup, backoff *redeemBackoff) error {
 	all := make([]solana.PublicKey, 0, len(group.subjects))
 	for subject := range group.subjects {
 		all = append(all, subject)
@@ -336,9 +402,13 @@ func (r *Runtime) redeemBatches(ctx context.Context, group *redeemGroup) {
 	}
 
 	for _, batch := range program.SplitBatchesFor(group.kind, maxBytes, all) {
-		err := r.redeemBatch(ctx, group, batch)
+		err := r.redeemBatch(ctx, group, batch, backoff)
 		if err == nil {
 			continue
+		}
+
+		if errors.Is(err, tx.ErrRPCTransient) {
+			return err
 		}
 
 		if len(batch) == 1 {
@@ -348,11 +418,18 @@ func (r *Runtime) redeemBatches(ctx context.Context, group *redeemGroup) {
 		}
 
 		for _, subject := range batch {
-			if err := r.redeemBatch(ctx, group, []solana.PublicKey{subject}); err != nil {
+			err := r.redeemBatch(ctx, group, []solana.PublicKey{subject}, backoff)
+			if errors.Is(err, tx.ErrRPCTransient) {
+				return err
+			}
+
+			if err != nil {
 				warn(subject, err)
 			}
 		}
 	}
+
+	return nil
 }
 
 func (r *Runtime) resolvePendingRedemptions(ctx context.Context) (map[string]bool, error) {
