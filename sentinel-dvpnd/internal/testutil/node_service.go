@@ -460,6 +460,13 @@ func (f *FakeNodeService) SetLeaseEventsJSON(enabled bool) {
 	f.leaseEventsJSON = enabled
 }
 
+func (f *FakeNodeService) SetLeaseRedeemed(address solana.PublicKey, redeemed uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.lease(address).ledger.RedeemedBaseUnits = redeemed
+}
+
 func (f *FakeNodeService) SetLeaseStatus(address solana.PublicKey, status nodeapi.LedgerStatus) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

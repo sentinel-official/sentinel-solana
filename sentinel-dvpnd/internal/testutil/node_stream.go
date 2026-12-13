@@ -129,6 +129,28 @@ func (f *FakeNodeService) PublishClosed(reason string) {
 	}
 }
 
+// PublishStaleVoucherRequest sends a lease's subscribers a voucher request with an older escrow and
+// redeemed amount than GetLease answers, as a node that has not synced its positions yet does.
+func (f *FakeNodeService) PublishStaleVoucherRequest(lease solana.PublicKey, escrow, redeemed uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	position := f.lease(lease).position()
+	position.Ledger.EscrowBaseUnits = escrow
+	position.Ledger.RedeemedBaseUnits = redeemed
+
+	data, err := json.Marshal(nodeapi.VoucherRequestEvent(position))
+	if err != nil {
+		panic(err)
+	}
+
+	for subscriber, address := range f.subscribers {
+		if address == lease {
+			subscriber.enqueue(api.EncodeEvent(api.Event{Data: data, Name: nodeapi.EventVoucherRequest}), false)
+		}
+	}
+}
+
 func (f *FakeNodeService) PublishVoucherRequest() {
 	f.mu.Lock()
 	defer f.mu.Unlock()

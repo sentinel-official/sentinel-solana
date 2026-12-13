@@ -16,6 +16,7 @@ import (
 	"github.com/sentinel-official/sentinel-go-sdk/v3/nodeapi"
 	"github.com/sentinel-official/sentinel-go-sdk/v3/session"
 	"github.com/sentinel-official/sentinel-go-sdk/v3/voucher"
+	"github.com/sentinel-official/sentinel-programs/clients/go/core"
 )
 
 const (
@@ -27,9 +28,16 @@ const (
 )
 
 var (
-	errLeaseNotOpen = errors.New("lease is not open")
-	errNodeChanged  = errors.New("lease node epoch changed")
+	errLeaseNotOpen     = errors.New("lease is not open")
+	errLeaseUnconfirmed = errors.New("chain did not answer for a lease the node reports differently")
+	errNodeChanged      = errors.New("lease node epoch changed")
 )
+
+// leaseRecheckAttempts, leaseRecheckDelay: how often the chain is asked before a node's ledger is
+// called wrong. The wait covers an RPC that is a few slots behind the one the node used.
+const leaseRecheckAttempts = 3
+
+var leaseRecheckDelay = 2 * time.Second //nolint:gochecknoglobals
 
 type leaseEvent struct {
 	err   error
@@ -53,10 +61,22 @@ type leaseWatcher struct {
 	done   chan struct{}
 }
 
-func (r *Runtime) auditLeasePayment(payment *leasePayment, view nodeapi.Position, snapshot Lease) error {
+func (r *Runtime) auditLeasePayment(
+	ctx context.Context, payment *leasePayment, view nodeapi.Position, snapshot Lease,
+) error {
 	ledgerLease := payment.lease
 	if !leaseLedgerMatches(ledgerLease, view.Ledger) && leaseLedgerMatches(snapshot, view.Ledger) {
 		ledgerLease = snapshot
+	}
+
+	// The stored lease is up to keepLeasesInterval old, and a node redeems on its own: hourly, and as
+	// soon as it starts. So a difference is checked on the chain before it counts against the node.
+	if !leaseLedgerMatches(ledgerLease, view.Ledger) && view.Ledger.OpenedAt == payment.lease.OpenedUnix {
+		if err := r.recheckLease(ctx, payment, view.Ledger); err != nil {
+			return err
+		}
+
+		ledgerLease = payment.lease
 	}
 
 	if err := r.verifyLeaseLedger(ledgerLease, view, payment.opening); err != nil {
@@ -200,7 +220,7 @@ func (r *Runtime) payLease(
 		return true, errLeaseNotOpen
 	}
 
-	if err := r.auditLeasePayment(payment, *resp.JSON200, snapshot); err != nil {
+	if err := r.auditLeasePayment(ctx, payment, *resp.JSON200, snapshot); err != nil {
 		return true, err
 	}
 
@@ -320,6 +340,86 @@ func (r *Runtime) readLeaseStream(
 	}
 }
 
+// recheckLease reads the lease from the chain, stores its amounts and reloads payment, until it matches
+// the node's ledger or the attempts run out. It returns an error when the chain could not be read;
+// a ledger the chain contradicts is left to verifyLeaseLedger.
+func (r *Runtime) recheckLease(ctx context.Context, payment *leasePayment, ledger nodeapi.Ledger) error {
+	var readErr error
+
+	for attempt := range leaseRecheckAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("%w: %w", errLeaseUnconfirmed, ctx.Err())
+			case <-time.After(leaseRecheckDelay):
+			}
+		}
+
+		if readErr = r.refreshLeaseAmounts(ctx, payment.lease); errors.Is(readErr, errLeaseNotOpen) {
+			return readErr
+		}
+
+		if readErr != nil {
+			continue
+		}
+
+		active, err := r.refreshLeasePayment(ctx, payment)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errLeaseUnconfirmed, err)
+		}
+
+		if !active {
+			return errLeaseNotOpen
+		}
+
+		if leaseLedgerMatches(payment.lease, ledger) {
+			return nil
+		}
+	}
+
+	if readErr != nil {
+		return fmt.Errorf("%w: %w", errLeaseUnconfirmed, readErr)
+	}
+
+	return nil
+}
+
+// refreshLeaseAmounts stores the escrow and the redeemed amount the chain holds for an open lease.
+func (r *Runtime) refreshLeaseAmounts(ctx context.Context, lease Lease) error {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+
+	address, err := solana.PublicKeyFromBase58(lease.Address)
+	if err != nil {
+		return fmt.Errorf("parsing lease address: %w", err)
+	}
+
+	account, err := r.programClient.FetchLease(ctx, address)
+	if errors.Is(err, core.ErrAccountNotFound) || errors.Is(err, core.ErrOwnerMismatch) {
+		return errLeaseNotOpen
+	}
+
+	if err != nil {
+		return fmt.Errorf("fetching lease: %w", err)
+	}
+
+	// An RPC behind the last sync may still answer with the older, lower amount: never go back.
+	redeemed := account.Value.Redeemed
+	if err := r.db.WithContext(ctx).Model(&Lease{}).
+		Where("address = ? AND opened_unix = ? AND redeemed <= ?", lease.Address, account.Value.OpenedAt, redeemed).
+		Updates(map[string]any{
+			"escrow":       account.Value.Escrow,
+			"redeemed":     redeemed,
+			"cumulative":   gorm.Expr("MAX(cumulative, ?)", redeemed),
+			"signature":    gorm.Expr("CASE WHEN cumulative < ? THEN NULL ELSE signature END", redeemed),
+			"updated_unix": time.Now().Unix(),
+		}).Error; err != nil {
+		return fmt.Errorf("saving lease amounts: %w", err)
+	}
+
+	return nil
+}
+
 func (r *Runtime) refreshLeasePayment(ctx context.Context, payment *leasePayment) (bool, error) {
 	var lease Lease
 	if err := r.db.WithContext(ctx).First(&lease, "address = ?", payment.lease.Address).Error; err != nil {
@@ -402,9 +502,11 @@ func (r *Runtime) runLeaseWatcher(ctx context.Context, lease Lease, probe Probe)
 		return
 	}
 
-	if err := r.auditLeasePayment(payment, *view, payment.lease); err != nil {
+	if err := r.auditLeasePayment(ctx, payment, *view, payment.lease); err != nil {
 		if errors.Is(err, session.ErrPrepayZero) || errors.Is(err, session.ErrPrepayTooSmall) {
 			r.log.Error().Err(err).Str("lease", lease.Address).Msg("invalid lease prepay block")
+		} else if auditPostponed(err) {
+			r.log.Warn().Err(err).Str("lease", lease.Address).Msg("lease audit postponed")
 		} else {
 			r.handleLeaseViolation(ctx, payment.lease, probe, err)
 		}
@@ -615,7 +717,37 @@ func (r *Runtime) watchLeasePayments(
 					return
 				}
 
-				if err := r.auditLeasePayment(payment, view, snapshot); err != nil {
+				// The request carries the node's stored copy, up to a minute old: a lease funded or redeemed
+				// since differs in it. Reading the lease makes the node refresh it from the chain first.
+				if !leaseLedgerMatches(payment.lease, view.Ledger) && !leaseLedgerMatches(snapshot, view.Ledger) {
+					current, err := r.readLease(ctx, client, payment.lease)
+					if isLeaseViolation(err) {
+						r.handleLeaseViolation(ctx, payment.lease, probe, err)
+
+						return
+					}
+
+					if err != nil {
+						r.log.Warn().Err(err).Str("lease", payment.lease.Address).Msg("lease audit postponed")
+
+						continue
+					}
+
+					view = *current
+				}
+
+				err = r.auditLeasePayment(ctx, payment, view, snapshot)
+				if errors.Is(err, errLeaseNotOpen) {
+					return
+				}
+
+				if auditPostponed(err) {
+					r.log.Warn().Err(err).Str("lease", payment.lease.Address).Msg("lease audit postponed")
+
+					continue
+				}
+
+				if err != nil {
 					r.handleLeaseViolation(ctx, payment.lease, probe, err)
 
 					return
@@ -653,7 +785,18 @@ func (r *Runtime) watchLeasePayments(
 						return
 					}
 
-					if err := r.auditLeasePayment(payment, *view, snapshot); err != nil {
+					err = r.auditLeasePayment(ctx, payment, *view, snapshot)
+					if errors.Is(err, errLeaseNotOpen) {
+						return
+					}
+
+					if auditPostponed(err) {
+						r.log.Warn().Err(err).Str("lease", payment.lease.Address).Msg("lease audit postponed")
+
+						continue
+					}
+
+					if err != nil {
 						r.handleLeaseViolation(ctx, payment.lease, probe, err)
 
 						return
@@ -692,6 +835,11 @@ func (r *Runtime) watchLeasePayments(
 			r.log.Warn().Err(err).Str("lease", payment.lease.Address).Msg("paying lease failed")
 		}
 	}
+}
+
+// auditPostponed reports an audit that reached no verdict: the node is neither cleared nor at fault.
+func auditPostponed(err error) bool {
+	return errors.Is(err, errLeaseUnconfirmed) || errors.Is(err, errLeaseNotOpen)
 }
 
 func isInvalidResponse(err error) bool {

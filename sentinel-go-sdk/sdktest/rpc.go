@@ -48,6 +48,7 @@ type FakeRPC struct {
 	accounts                  map[solana.PublicKey]Account
 	mu                        sync.Mutex
 	programAccountsCommitment rpc.CommitmentType
+	refusedReads              map[solana.PublicKey]int
 	sent                      []*solana.Transaction
 }
 
@@ -135,6 +136,14 @@ func (f *FakeRPC) ServeHTTP(writer http.ResponseWriter, httpReq *http.Request) {
 	if err := json.NewEncoder(writer).Encode(resp); err != nil {
 		http.Error(writer, err.Error(), http.StatusInternalServerError)
 	}
+}
+
+// RefuseReads answers the next count reads of one account with a rate limit, as a public RPC does.
+func (f *FakeRPC) RefuseReads(address solana.PublicKey, count int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.refusedReads = map[solana.PublicKey]int{address: count}
 }
 
 func (f *FakeRPC) SetAccount(address solana.PublicKey, account Account) {
@@ -275,6 +284,12 @@ func (f *FakeRPC) getAccountInfo(params []json.RawMessage) (any, *rpcError) {
 	}
 
 	f.accountInfoCommitment = opts.Commitment
+
+	if f.refusedReads[address] > 0 {
+		f.refusedReads[address]--
+
+		return nil, &rpcError{Code: http.StatusTooManyRequests, Message: "Connection rate limits exceeded"}
+	}
 
 	account, ok := f.accounts[address]
 	if !ok {

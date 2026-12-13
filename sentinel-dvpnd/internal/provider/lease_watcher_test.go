@@ -232,7 +232,7 @@ func TestRuntime_StartLeaseWatcher_RecoversContactWithoutKeepLeases(t *testing.T
 }
 
 func TestRuntime_StartLeaseWatcher_RefusesInvalidLedger(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(provider.SetLeaseRecheckDelay(10 * time.Millisecond))
 
 	for _, scenario := range []string{
 		"foreign signature", "repricing", "inflated usage", "settled", "escrow mismatch", "unpayable opening",
@@ -252,6 +252,14 @@ func TestRuntime_StartLeaseWatcher_RefusesInvalidLedger(t *testing.T) {
 				settled = 1
 			case "escrow mismatch":
 				escrow++
+
+				home.RPC.SetAccount(solana.MustPublicKeyFromBase58(lease.Address), sdktest.Account{
+					Data: sdktest.EncodeAccount(dvpn.LeaseAccountDiscriminator, dvpn.Lease{
+						Escrow: lease.Escrow, Mode: lease.Mode, Node: home.NodeAddress, NodeOpenedAt: lease.NodeOpenedUnix,
+						OpenedAt: lease.OpenedUnix, Status: dvpn.PositionStatusOpen,
+					}),
+					Owner: home.ProgramClient.ProgramID,
+				})
 			case "unpayable opening":
 				lease.OpenedUnix -= 90
 				lease.Escrow = paid
@@ -483,4 +491,154 @@ func TestRuntime_SyncLeases_RetainsVoucherUnlessRedeemedAdvances(t *testing.T) {
 	require.NoError(t, home.DB.First(&stored, "address = ?", lease.Address).Error)
 	require.Equal(t, chainLease.Redeemed, stored.Cumulative)
 	require.Empty(t, stored.Signature)
+}
+
+// A node redeems on its own, hourly and as soon as it starts, so its ledger is ahead of the stored lease
+// until the next sync. That is not a violation: the chain confirms it.
+func TestRuntime_StartLeaseWatcher_NodeRedeemedBeforeSync(t *testing.T) {
+	t.Cleanup(provider.SetLeaseRecheckDelay(10 * time.Millisecond))
+
+	const redeemed = uint64(30_000)
+
+	for _, tc := range []struct {
+		name        string
+		chain       uint64
+		onEvent     bool
+		rateLimited int
+		violation   bool
+		postponed   bool
+	}{
+		{name: "first read", chain: redeemed},
+		{name: "voucher request", chain: redeemed, onEvent: true},
+		{name: "one rpc refusal", chain: redeemed, rateLimited: 1},
+		{name: "rpc refuses every read", chain: redeemed, rateLimited: 1_000, postponed: true},
+		{name: "voucher request, rpc refuses every read", chain: redeemed, onEvent: true, rateLimited: 1_000},
+		{name: "chain contradicts the node", chain: 0, violation: true},
+		{name: "voucher request, chain contradicts the node", chain: 0, onEvent: true, violation: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, r, lease, probe := newLeaseWatchFixture(t)
+			require.NoError(t, home.DB.Create(&provider.RosterNode{Node: probe.Node, Plan: planName}).Error)
+
+			address := solana.MustPublicKeyFromBase58(lease.Address)
+			lease.Cumulative = 60_000
+			require.NoError(t, home.DB.Save(&lease).Error)
+			home.NodeService.SeedLease(home.DaemonKey, address, lease.Cumulative, 0,
+				lease.Escrow, lease.RatePerHour, lease.OpenedUnix)
+			home.RPC.SetAccount(address, sdktest.Account{
+				Data: sdktest.EncodeAccount(dvpn.LeaseAccountDiscriminator, dvpn.Lease{
+					Escrow: lease.Escrow, Mode: lease.Mode, Node: home.NodeAddress, NodeOpenedAt: lease.NodeOpenedUnix,
+					OpenedAt: lease.OpenedUnix, Redeemed: tc.chain, Status: dvpn.PositionStatusOpen,
+				}),
+				Owner: home.ProgramClient.ProgramID,
+			})
+
+			if tc.onEvent {
+				provider.StartLeaseWatcher(t.Context(), r, lease, probe)
+				require.Eventually(t, func() bool { return home.NodeService.StreamOpenCount() == 1 },
+					2*time.Second, 10*time.Millisecond)
+			}
+
+			home.NodeService.SetLeaseRedeemed(address, redeemed)
+
+			// Only the reads of the lease are refused: the watcher's own check of the node comes first.
+			if tc.rateLimited > 0 {
+				home.RPC.RefuseReads(address, tc.rateLimited)
+			}
+
+			if tc.onEvent {
+				home.NodeService.PublishVoucherRequest()
+			} else {
+				provider.StartLeaseWatcher(t.Context(), r, lease, probe)
+			}
+
+			if tc.violation {
+				require.Eventually(t, func() bool { return len(home.RPC.Sent()) > 0 }, 3*time.Second, 10*time.Millisecond)
+				require.True(t, bytes.HasPrefix(
+					[]byte(home.RPC.Sent()[0].Message.Instructions[0].Data),
+					dvpn.StartCloseLeaseInstructionDiscriminator[:],
+				))
+
+				return
+			}
+
+			require.Never(t, func() bool { return len(home.RPC.Sent()) > 0 }, 1500*time.Millisecond, 20*time.Millisecond)
+			require.Equal(t, !tc.postponed, provider.WatcherRunning(r, lease.Address))
+
+			var members []provider.RosterNode
+			require.NoError(t, home.DB.Where("node = ?", probe.Node).Find(&members).Error)
+			require.Len(t, members, 1)
+
+			var stored provider.Lease
+			require.NoError(t, home.DB.First(&stored, "address = ?", lease.Address).Error)
+			require.Equal(t, provider.StatusOpen, stored.Status)
+
+			if tc.rateLimited <= 1 {
+				require.Equal(t, redeemed, stored.Redeemed)
+			}
+		})
+	}
+}
+
+// A voucher request carries the node's stored copy of the lease. When the provider funds the lease, that
+// copy is behind for up to a minute; only what the node answers when asked again counts.
+func TestRuntime_StartLeaseWatcher_StaleVoucherRequest(t *testing.T) {
+	t.Cleanup(provider.SetLeaseRecheckDelay(10 * time.Millisecond))
+
+	const (
+		oldEscrow = uint64(50_000_000)
+		redeemed  = uint64(30_000)
+	)
+
+	for _, tc := range []struct {
+		name        string
+		nodeEscrow  uint64 // what the node answers when asked again; zero means the real one
+		oldRedeemed uint64
+		violation   bool
+	}{
+		{name: "funded since", oldRedeemed: redeemed},
+		{name: "funded and redeemed since"},
+		{name: "node still disagrees", nodeEscrow: oldEscrow, oldRedeemed: redeemed, violation: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, r, lease, probe := newLeaseWatchFixture(t)
+			address := solana.MustPublicKeyFromBase58(lease.Address)
+			lease.Cumulative, lease.Redeemed = 60_000, redeemed
+			require.NoError(t, home.DB.Save(&lease).Error)
+			home.NodeService.SeedLease(home.DaemonKey, address, lease.Cumulative, 0,
+				lease.Escrow, lease.RatePerHour, lease.OpenedUnix)
+			home.NodeService.SetLeaseRedeemed(address, redeemed)
+			home.RPC.SetAccount(address, sdktest.Account{
+				Data: sdktest.EncodeAccount(dvpn.LeaseAccountDiscriminator, dvpn.Lease{
+					Escrow: lease.Escrow, Mode: lease.Mode, Node: home.NodeAddress, NodeOpenedAt: lease.NodeOpenedUnix,
+					OpenedAt: lease.OpenedUnix, Redeemed: redeemed, Status: dvpn.PositionStatusOpen,
+				}),
+				Owner: home.ProgramClient.ProgramID,
+			})
+
+			provider.StartLeaseWatcher(t.Context(), r, lease, probe)
+			require.Eventually(t, func() bool { return home.NodeService.StreamOpenCount() == 1 },
+				2*time.Second, 10*time.Millisecond)
+
+			if tc.nodeEscrow != 0 {
+				home.NodeService.SeedLease(home.DaemonKey, address, lease.Cumulative, 0,
+					tc.nodeEscrow, lease.RatePerHour, lease.OpenedUnix)
+				home.NodeService.SetLeaseRedeemed(address, redeemed)
+			}
+
+			reads := home.NodeService.LeaseReadCount()
+			home.NodeService.PublishStaleVoucherRequest(address, oldEscrow, tc.oldRedeemed)
+			require.Eventually(t, func() bool { return home.NodeService.LeaseReadCount() > reads },
+				2*time.Second, 10*time.Millisecond)
+
+			if tc.violation {
+				require.Eventually(t, func() bool { return len(home.RPC.Sent()) > 0 }, 3*time.Second, 10*time.Millisecond)
+
+				return
+			}
+
+			require.Never(t, func() bool { return len(home.RPC.Sent()) > 0 }, 1500*time.Millisecond, 20*time.Millisecond)
+			require.True(t, provider.WatcherRunning(r, lease.Address))
+		})
+	}
 }

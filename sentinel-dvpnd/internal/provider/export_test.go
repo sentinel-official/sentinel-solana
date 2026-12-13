@@ -106,3 +106,11 @@ func WatcherRunning(r *Runtime, address string) bool {
 
 	return r.watchers[address] != nil
 }
+
+// SetLeaseRecheckDelay shortens the waits between chain reads; the returned func restores them.
+func SetLeaseRecheckDelay(delay time.Duration) (restore func()) {
+	old := leaseRecheckDelay
+	leaseRecheckDelay = delay
+
+	return func() { leaseRecheckDelay = old }
+}
