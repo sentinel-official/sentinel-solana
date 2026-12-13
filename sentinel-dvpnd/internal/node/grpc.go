@@ -15,7 +15,6 @@ import (
 
 const (
 	listRedemptionsLimit = 200
-	listSessionsLimit    = 500
 	redeemReceiptLimit   = 20
 )
 
@@ -81,7 +80,12 @@ func (g *grpcServer) GetNodeSession(
 		return nil, daemonv1.ToStatus(store.WrapNotFound(err))
 	}
 
-	return &daemonv1.GetNodeSessionResponse{Session: toProtoSession(sess)}, nil
+	sessions, err := g.runtime.toProtoSessions(ctx, []Session{sess})
+	if err != nil {
+		return nil, daemonv1.ToStatus(err)
+	}
+
+	return &daemonv1.GetNodeSessionResponse{Session: sessions[0]}, nil
 }
 
 func (g *grpcServer) HeartbeatNow(
@@ -97,17 +101,11 @@ func (g *grpcServer) HeartbeatNow(
 
 func (g *grpcServer) ListNodeSessions(
 	ctx context.Context,
-	_ *daemonv1.ListNodeSessionsRequest,
+	req *daemonv1.ListNodeSessionsRequest,
 ) (*daemonv1.ListNodeSessionsResponse, error) {
-	var sessions []Session
-	if err := g.runtime.db.WithContext(ctx).
-		Order("created_unix desc").Limit(listSessionsLimit).Find(&sessions).Error; err != nil {
+	response, err := g.runtime.listSessions(ctx, req)
+	if err != nil {
 		return nil, daemonv1.ToStatus(err)
-	}
-
-	response := &daemonv1.ListNodeSessionsResponse{}
-	for _, sess := range sessions {
-		response.Sessions = append(response.Sessions, toProtoSession(sess))
 	}
 
 	return response, nil
@@ -216,22 +214,5 @@ func toProtoRedemption(row Redemption) *daemonv1.Redemption {
 		Signature:   row.Signature,
 		Status:      row.Status,
 		Subjects:    parseSubjects(row.Subjects),
-	}
-}
-
-func toProtoSession(sess Session) *daemonv1.NodeSession {
-	return &daemonv1.NodeSession{
-		CreatedAt:  sess.CreatedUnix,
-		Credential: sess.Credential,
-		Id:         sess.ID,
-		PeerId:     sess.PeerID,
-		Status:     sess.Status,
-		Subject:    sess.Subject,
-		UpdatedAt:  sess.UpdatedUnix,
-		Usage: &daemonv1.Usage{
-			RxBytes: sess.RxBytes,
-			Seconds: sess.Seconds,
-			TxBytes: sess.TxBytes,
-		},
 	}
 }

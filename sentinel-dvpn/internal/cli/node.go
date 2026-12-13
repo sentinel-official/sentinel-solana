@@ -10,6 +10,7 @@ import (
 
 	"github.com/solana-foundation/solana-go/v2"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/sentinel-official/sentinel-dvpn/internal/config"
 	"github.com/sentinel-official/sentinel-go-sdk/v3/api"
@@ -255,11 +256,22 @@ func newNodeSessionCmd(daemon *dialer, printer *Printer) *cobra.Command {
 }
 
 func newNodeSessionsCmd(daemon *dialer, printer *Printer) *cobra.Command {
+	req := &daemonv1.ListNodeSessionsRequest{}
+	addFlags := func(flags *pflag.FlagSet) {
+		flags.Uint32Var(&req.PageSize, "page-size", 0, "read page by page, `count` sessions each (0 means 500, at most 1000)")
+		flags.StringVar(&req.PageToken, "page-token", "", "next_page_token of the page before")
+		flags.Int64Var(&req.UpdatedSince, "updated-since", 0,
+			"leave out sessions closed and last updated before this time, in `unix-seconds`")
+	}
+	newRequest := func(*cobra.Command, []string) (*daemonv1.ListNodeSessionsRequest, error) {
+		return req, nil
+	}
 	spec := callSpec[daemonv1.ListNodeSessionsResponse]{
-		Args:  cobra.NoArgs,
-		Role:  roleNode,
-		Short: "list sessions the node is serving",
-		Use:   "sessions",
+		AddFlags: addFlags,
+		Args:     cobra.NoArgs,
+		Role:     roleNode,
+		Short:    "list sessions the node is serving",
+		Use:      "sessions",
 	}
 
 	return newUnaryCallCmd(
@@ -268,7 +280,7 @@ func newNodeSessionsCmd(daemon *dialer, printer *Printer) *cobra.Command {
 		spec,
 		daemonv1.NewNodeServiceClient,
 		daemonv1.NodeServiceClient.ListNodeSessions,
-		nil,
+		newRequest,
 	)
 }
 

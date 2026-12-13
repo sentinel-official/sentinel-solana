@@ -187,12 +187,38 @@ message NodeSession {
   string status = 6;
   int64 created_at = 7;
   int64 updated_at = 8;
+  // What price counts: 1 per GB, 2 per hour. Ticket sessions carry 1 with a zero price.
+  uint32 basis = 9;
+  uint64 price = 10;
+  // Service type of the peer, empty when the session does not record one.
+  string protocol = 11;
+  string close_reason = 12;
+  // provider, lease and subscription are set for ticket sessions only.
+  string provider = 13;
+  string lease = 14;
+  string subscription = 15;
+  // The ticket's user or the channel's owner, empty when not known.
+  string user = 16;
 }
 
-message ListNodeSessionsRequest {}
+// An empty request returns the newest 500 sessions and sets neither next_page_token nor as_of.
+// Setting any field reads page by page, newest first by creation time.
+message ListNodeSessionsRequest {
+  // Unix seconds. Returns every session that is not closed, whatever its updated_at (an idle session
+  // is not written), and the closed ones updated at or after this time.
+  int64 updated_since = 1;
+  // Zero means 500; at most 1000 are returned.
+  uint32 page_size = 2;
+  // next_page_token of the page before. It carries updated_since; sending a different one is an error.
+  string page_token = 3;
+}
 
 message ListNodeSessionsResponse {
   repeated NodeSession sessions = 1;
+  // Empty on the last page.
+  string next_page_token = 2;
+  // Unix seconds, the same on every page of one read: the updated_since for the next read.
+  int64 as_of = 3;
 }
 
 message GetNodeSessionRequest {

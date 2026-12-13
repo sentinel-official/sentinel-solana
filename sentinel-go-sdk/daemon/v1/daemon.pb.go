@@ -1705,15 +1705,27 @@ func (x *GetNodeInfoResponse) GetInfo() *NodeInfo {
 }
 
 type NodeSession struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Credential    string                 `protobuf:"bytes,2,opt,name=credential,proto3" json:"credential,omitempty"`
-	Subject       string                 `protobuf:"bytes,3,opt,name=subject,proto3" json:"subject,omitempty"`
-	PeerId        string                 `protobuf:"bytes,4,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
-	Usage         *Usage                 `protobuf:"bytes,5,opt,name=usage,proto3" json:"usage,omitempty"`
-	Status        string                 `protobuf:"bytes,6,opt,name=status,proto3" json:"status,omitempty"`
-	CreatedAt     int64                  `protobuf:"varint,7,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	UpdatedAt     int64                  `protobuf:"varint,8,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Id         string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Credential string                 `protobuf:"bytes,2,opt,name=credential,proto3" json:"credential,omitempty"`
+	Subject    string                 `protobuf:"bytes,3,opt,name=subject,proto3" json:"subject,omitempty"`
+	PeerId     string                 `protobuf:"bytes,4,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
+	Usage      *Usage                 `protobuf:"bytes,5,opt,name=usage,proto3" json:"usage,omitempty"`
+	Status     string                 `protobuf:"bytes,6,opt,name=status,proto3" json:"status,omitempty"`
+	CreatedAt  int64                  `protobuf:"varint,7,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	UpdatedAt  int64                  `protobuf:"varint,8,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	// What price counts: 1 per GB, 2 per hour. Ticket sessions carry 1 with a zero price.
+	Basis uint32 `protobuf:"varint,9,opt,name=basis,proto3" json:"basis,omitempty"`
+	Price uint64 `protobuf:"varint,10,opt,name=price,proto3" json:"price,omitempty"`
+	// Service type of the peer, empty when the session does not record one.
+	Protocol    string `protobuf:"bytes,11,opt,name=protocol,proto3" json:"protocol,omitempty"`
+	CloseReason string `protobuf:"bytes,12,opt,name=close_reason,json=closeReason,proto3" json:"close_reason,omitempty"`
+	// provider, lease and subscription are set for ticket sessions only.
+	Provider     string `protobuf:"bytes,13,opt,name=provider,proto3" json:"provider,omitempty"`
+	Lease        string `protobuf:"bytes,14,opt,name=lease,proto3" json:"lease,omitempty"`
+	Subscription string `protobuf:"bytes,15,opt,name=subscription,proto3" json:"subscription,omitempty"`
+	// The ticket's user or the channel's owner, empty when not known.
+	User          string `protobuf:"bytes,16,opt,name=user,proto3" json:"user,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1804,8 +1816,73 @@ func (x *NodeSession) GetUpdatedAt() int64 {
 	return 0
 }
 
+func (x *NodeSession) GetBasis() uint32 {
+	if x != nil {
+		return x.Basis
+	}
+	return 0
+}
+
+func (x *NodeSession) GetPrice() uint64 {
+	if x != nil {
+		return x.Price
+	}
+	return 0
+}
+
+func (x *NodeSession) GetProtocol() string {
+	if x != nil {
+		return x.Protocol
+	}
+	return ""
+}
+
+func (x *NodeSession) GetCloseReason() string {
+	if x != nil {
+		return x.CloseReason
+	}
+	return ""
+}
+
+func (x *NodeSession) GetProvider() string {
+	if x != nil {
+		return x.Provider
+	}
+	return ""
+}
+
+func (x *NodeSession) GetLease() string {
+	if x != nil {
+		return x.Lease
+	}
+	return ""
+}
+
+func (x *NodeSession) GetSubscription() string {
+	if x != nil {
+		return x.Subscription
+	}
+	return ""
+}
+
+func (x *NodeSession) GetUser() string {
+	if x != nil {
+		return x.User
+	}
+	return ""
+}
+
+// An empty request returns the newest 500 sessions and sets neither next_page_token nor as_of.
+// Setting any field reads page by page, newest first by creation time.
 type ListNodeSessionsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Unix seconds. Returns every session that is not closed, whatever its updated_at (an idle session
+	// is not written), and the closed ones updated at or after this time.
+	UpdatedSince int64 `protobuf:"varint,1,opt,name=updated_since,json=updatedSince,proto3" json:"updated_since,omitempty"`
+	// Zero means 500; at most 1000 are returned.
+	PageSize uint32 `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	// next_page_token of the page before. It carries updated_since; sending a different one is an error.
+	PageToken     string `protobuf:"bytes,3,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1840,9 +1917,34 @@ func (*ListNodeSessionsRequest) Descriptor() ([]byte, []int) {
 	return file_daemon_proto_rawDescGZIP(), []int{30}
 }
 
+func (x *ListNodeSessionsRequest) GetUpdatedSince() int64 {
+	if x != nil {
+		return x.UpdatedSince
+	}
+	return 0
+}
+
+func (x *ListNodeSessionsRequest) GetPageSize() uint32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListNodeSessionsRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
 type ListNodeSessionsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Sessions      []*NodeSession         `protobuf:"bytes,1,rep,name=sessions,proto3" json:"sessions,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Sessions []*NodeSession         `protobuf:"bytes,1,rep,name=sessions,proto3" json:"sessions,omitempty"`
+	// Empty on the last page.
+	NextPageToken string `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	// Unix seconds, the same on every page of one read: the updated_since for the next read.
+	AsOf          int64 `protobuf:"varint,3,opt,name=as_of,json=asOf,proto3" json:"as_of,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1882,6 +1984,20 @@ func (x *ListNodeSessionsResponse) GetSessions() []*NodeSession {
 		return x.Sessions
 	}
 	return nil
+}
+
+func (x *ListNodeSessionsResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
+}
+
+func (x *ListNodeSessionsResponse) GetAsOf() int64 {
+	if x != nil {
+		return x.AsOf
+	}
+	return 0
 }
 
 type GetNodeSessionRequest struct {
@@ -3758,7 +3874,7 @@ const file_daemon_proto_rawDesc = "" +
 	" \x01(\v2\x1a.sentinel.daemon.v1.PricesR\x06prices\"\x14\n" +
 	"\x12GetNodeInfoRequest\"G\n" +
 	"\x13GetNodeInfoResponse\x120\n" +
-	"\x04info\x18\x01 \x01(\v2\x1c.sentinel.daemon.v1.NodeInfoR\x04info\"\xf7\x01\n" +
+	"\x04info\x18\x01 \x01(\v2\x1c.sentinel.daemon.v1.NodeInfoR\x04info\"\xcc\x03\n" +
 	"\vNodeSession\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1e\n" +
 	"\n" +
@@ -3771,10 +3887,25 @@ const file_daemon_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\a \x01(\x03R\tcreatedAt\x12\x1d\n" +
 	"\n" +
-	"updated_at\x18\b \x01(\x03R\tupdatedAt\"\x19\n" +
-	"\x17ListNodeSessionsRequest\"W\n" +
+	"updated_at\x18\b \x01(\x03R\tupdatedAt\x12\x14\n" +
+	"\x05basis\x18\t \x01(\rR\x05basis\x12\x14\n" +
+	"\x05price\x18\n" +
+	" \x01(\x04R\x05price\x12\x1a\n" +
+	"\bprotocol\x18\v \x01(\tR\bprotocol\x12!\n" +
+	"\fclose_reason\x18\f \x01(\tR\vcloseReason\x12\x1a\n" +
+	"\bprovider\x18\r \x01(\tR\bprovider\x12\x14\n" +
+	"\x05lease\x18\x0e \x01(\tR\x05lease\x12\"\n" +
+	"\fsubscription\x18\x0f \x01(\tR\fsubscription\x12\x12\n" +
+	"\x04user\x18\x10 \x01(\tR\x04user\"z\n" +
+	"\x17ListNodeSessionsRequest\x12#\n" +
+	"\rupdated_since\x18\x01 \x01(\x03R\fupdatedSince\x12\x1b\n" +
+	"\tpage_size\x18\x02 \x01(\rR\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\x03 \x01(\tR\tpageToken\"\x94\x01\n" +
 	"\x18ListNodeSessionsResponse\x12;\n" +
-	"\bsessions\x18\x01 \x03(\v2\x1f.sentinel.daemon.v1.NodeSessionR\bsessions\"'\n" +
+	"\bsessions\x18\x01 \x03(\v2\x1f.sentinel.daemon.v1.NodeSessionR\bsessions\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12\x13\n" +
+	"\x05as_of\x18\x03 \x01(\x03R\x04asOf\"'\n" +
 	"\x15GetNodeSessionRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"S\n" +
 	"\x16GetNodeSessionResponse\x129\n" +

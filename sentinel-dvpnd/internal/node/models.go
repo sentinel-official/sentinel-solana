@@ -8,6 +8,7 @@ import (
 
 	"github.com/solana-foundation/solana-go/v2"
 
+	"github.com/sentinel-official/sentinel-go-sdk/v3/service"
 	"github.com/sentinel-official/sentinel-go-sdk/v3/session"
 )
 
@@ -87,6 +88,19 @@ type Session struct {
 	TxBytes         uint64
 	TxCounter       uint64
 	UpdatedUnix     int64 `gorm:"autoUpdateTime"`
+}
+
+// protocol is the service type in the stored peer request, empty when the row has no readable one.
+func (sess *Session) protocol() service.Name {
+	var stored struct {
+		Name service.Name `json:"type"`
+	}
+
+	if len(sess.PeerRequest) == 0 || json.Unmarshal(sess.PeerRequest, &stored) != nil {
+		return ""
+	}
+
+	return stored.Name
 }
 
 func (sess *Session) Usage() session.Usage {

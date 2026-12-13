@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/sentinel-official/sentinel-dvpn/internal/cli"
 	"github.com/sentinel-official/sentinel-go-sdk/v3/daemon/instance"
@@ -109,12 +110,17 @@ func TestNewUnaryCallCmd_DaemonCommandsThroughRoot(t *testing.T) {
 		{
 			args: nodeArgs("session", "ns-1"),
 			want: `{"session":{"id":"ns-1","credential":"","subject":"",` +
-				`"peer_id":"","usage":null,"status":"active","created_at":0,"updated_at":0}}`,
+				`"peer_id":"","usage":null,"status":"active","created_at":0,"updated_at":0,` +
+				`"basis":0,"price":0,"protocol":"","close_reason":"","provider":"","lease":"",` +
+				`"subscription":"","user":""}}`,
 		},
 		{
 			args: nodeArgs("sessions"),
 			want: `{"sessions":[{"id":"ns-1","credential":"","subject":"",` +
-				`"peer_id":"","usage":null,"status":"active","created_at":0,"updated_at":0}]}`,
+				`"peer_id":"","usage":null,"status":"active","created_at":0,"updated_at":0,` +
+				`"basis":0,"price":0,"protocol":"","close_reason":"","provider":"","lease":"",` +
+				`"subscription":"","user":""}],` +
+				`"next_page_token":"","as_of":0}`,
 		},
 		{
 			args: nodeArgs("status"),
@@ -174,6 +180,68 @@ func TestNewUnaryCallCmd_DaemonCommandsThroughRoot(t *testing.T) {
 		require.NoError(t, root.ExecuteContext(t.Context()), tc.args)
 		require.JSONEq(t, tc.want, out.String(), tc.args)
 	}
+}
+
+// recordingNodeService keeps the list requests it receives.
+type recordingNodeService struct {
+	daemonv1.UnimplementedNodeServiceServer
+
+	requests chan *daemonv1.ListNodeSessionsRequest
+}
+
+func (s recordingNodeService) ListNodeSessions(
+	_ context.Context,
+	req *daemonv1.ListNodeSessionsRequest,
+) (*daemonv1.ListNodeSessionsResponse, error) {
+	s.requests <- req
+
+	return &daemonv1.ListNodeSessionsResponse{
+		AsOf:          1_700_000_000,
+		NextPageToken: "next",
+		Sessions: []*daemonv1.NodeSession{{
+			Basis:        2,
+			CloseReason:  "idle",
+			Id:           "ns-1",
+			Lease:        "lease-1",
+			Price:        5,
+			Protocol:     "wireguard",
+			Provider:     "provider-1",
+			Subscription: "subscription-1",
+			User:         "user-1",
+		}},
+	}, nil
+}
+
+func TestNodeSessionsCmd_RequestFlags(t *testing.T) {
+	t.Parallel()
+
+	requests := make(chan *daemonv1.ListNodeSessionsRequest, 1)
+	endpoint := startFakeDaemon(t, func(srv *grpc.Server) {
+		daemonv1.RegisterNodeServiceServer(srv, recordingNodeService{requests: requests})
+	})
+
+	cases := []struct {
+		args []string
+		want *daemonv1.ListNodeSessionsRequest
+	}{
+		{args: nodeArgs("sessions"), want: &daemonv1.ListNodeSessionsRequest{}},
+		{
+			args: nodeArgs("sessions", "--updated-since", "1700000000", "--page-size", "250", "--page-token", "abc"),
+			want: &daemonv1.ListNodeSessionsRequest{PageSize: 250, PageToken: "abc", UpdatedSince: 1_700_000_000},
+		},
+	}
+	for _, tc := range cases {
+		root, out := newRoot(t, endpoint, tc.args...)
+		require.NoError(t, root.ExecuteContext(t.Context()), tc.args)
+		require.True(t, proto.Equal(tc.want, receiveCall(t, requests)), tc.args)
+		require.JSONEq(t, `{"sessions":[{"id":"ns-1","credential":"","subject":"","peer_id":"","usage":null,`+
+			`"status":"","created_at":0,"updated_at":0,"basis":2,"price":5,"protocol":"wireguard",`+
+			`"close_reason":"idle","provider":"provider-1","lease":"lease-1","subscription":"subscription-1",`+
+			`"user":"user-1"}],"next_page_token":"next","as_of":1700000000}`, out.String())
+	}
+
+	root, _ := newRoot(t, endpoint, nodeArgs("sessions", "--page-size", "-1")...)
+	require.ErrorContains(t, root.ExecuteContext(t.Context()), "page-size")
 }
 
 func TestNewUnaryCallCmd_ParentCancellation(t *testing.T) {
