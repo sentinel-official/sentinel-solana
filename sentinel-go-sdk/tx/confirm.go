@@ -61,11 +61,13 @@ func (e *UnsentError) Unwrap() error {
 }
 
 type statusUpdate struct {
-	chainErr any
-	err      error
-	failed   bool
-	reached  bool
-	slot     uint64
+	chainErr    any
+	contextSlot uint64
+	err         error
+	failed      bool
+	known       bool
+	reached     bool
+	slot        uint64
 }
 
 func awaitSignature(
@@ -126,21 +128,25 @@ func confirm(
 				return update.slot, nil
 			}
 		case <-poll.C:
-			height, err := rpcClient.GetBlockHeight(ctx, cfg.Commitment)
+			epoch, err := rpcClient.GetEpochInfo(ctx, cfg.Commitment)
 			if err != nil {
 				continue
 			}
 
-			if height > signed.lastValidBlockHeight {
+			if epoch.BlockHeight > signed.lastValidBlockHeight {
 				final, ferr := signatureStatus(ctx, rpcClient, sig, cfg.Commitment, true)
 				switch {
 				case ferr == nil && final.reached:
 					return final.slot, nil
 				case ferr == nil && final.failed:
 					return 0, &FailedOnChainError{Err: fetchProgramError(ctx, rpcClient, signed, final.chainErr)}
-				default:
+				case ferr == nil && !final.known && final.contextSlot >= epoch.AbsoluteSlot:
 					return 0, ErrBlockhashExpired
 				}
+
+				// Expired makes the caller sign again, so it needs proof: a status read that worked, from a
+				// server that has seen the expiry, and that does not know the signature. Until then keep asking.
+				continue
 			}
 
 			if time.Now().After(rebroadcastAt) {
@@ -277,7 +283,12 @@ func signatureStatus(
 	}
 
 	if len(resp.Value) == 0 || resp.Value[0] == nil {
-		return statusUpdate{}, nil
+		return statusUpdate{contextSlot: resp.Context.Slot}, nil
+	}
+
+	pending := statusUpdate{
+		contextSlot: resp.Context.Slot,
+		known:       true,
 	}
 
 	status := resp.Value[0]
@@ -291,7 +302,7 @@ func signatureStatus(
 
 		return update, nil
 	case status.Err != nil:
-		return statusUpdate{}, nil
+		return pending, nil
 	case reached(status.ConfirmationStatus, commitment):
 		update := statusUpdate{
 			reached: true,
@@ -300,7 +311,7 @@ func signatureStatus(
 
 		return update, nil
 	default:
-		return statusUpdate{}, nil
+		return pending, nil
 	}
 }
 
