@@ -470,6 +470,68 @@ func TestSend_RebuildsAfterExpiry(t *testing.T) {
 	require.Len(t, distinct, 1)
 }
 
+func TestSend_ExpiryNeedsProof(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		landedStatus string
+		name         string
+		statusErrors int
+		statusSlot   uint64
+		unconfirmed  bool
+		wantErr      error
+	}{
+		{name: "landed and the status reads recover", statusErrors: 6},
+		{name: "landed and no status read works", statusErrors: 1_000, wantErr: tx.ErrOutcomeIndeterminate},
+		{landedStatus: "processed", name: "landed but not confirmed yet", wantErr: tx.ErrOutcomeIndeterminate},
+		{
+			name: "the status server is behind the expiry", statusSlot: 99,
+			unconfirmed: true, wantErr: tx.ErrOutcomeIndeterminate,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fakeRPC := sdktest.NewFakeRPC(t)
+			fakeRPC.BlockHeight = 300
+			fakeRPC.LandedStatus = tc.landedStatus
+			fakeRPC.StatusErrors = tc.statusErrors
+			fakeRPC.StatusSlot = tc.statusSlot
+			fakeRPC.Unconfirmed = tc.unconfirmed
+
+			// As on chain: the next attempt gets a new blockhash, so signing again makes a second payment.
+			simulations := byte(0)
+			fakeRPC.Simulate = func(*solana.Transaction) sdktest.SimulateResult {
+				simulations++
+				fakeRPC.Blockhash = solana.Hash{simulations}
+
+				return sdktest.SimulateResult{UnitsConsumed: 5_000}
+			}
+
+			signer, err := solana.NewRandomPrivateKey()
+			require.NoError(t, err)
+
+			cfg := tx.DefaultConfig()
+			cfg.ConfirmTimeout = 5 * time.Second
+			cfg.RetryDelay = 0
+
+			_, err = tx.Send(t.Context(), fakeRPC.NewClient(), nil, signer, cfg, selfTransferIxs(signer))
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
+
+			distinct := map[solana.Signature]struct{}{}
+			for _, sentTx := range fakeRPC.Sent() {
+				distinct[sentTx.Signatures[0]] = struct{}{}
+			}
+
+			require.Len(t, distinct, 1)
+		})
+	}
+}
+
 func TestSend_RejectsEmpty(t *testing.T) {
 	t.Parallel()
 

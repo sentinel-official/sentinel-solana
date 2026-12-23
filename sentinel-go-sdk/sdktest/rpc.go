@@ -31,12 +31,14 @@ type FakeRPC struct {
 	Blockhash                 solana.Hash
 	BlockHeight               uint64
 	LandedErr                 any
+	LandedStatus              string
 	Logs                      []string
 	PrioritizationFees        []uint64
 	Server                    *httptest.Server
 	Simulate                  func(tx *solana.Transaction) SimulateResult
 	Slot                      uint64
 	StatusErrors              int
+	StatusSlot                uint64
 	Statuses                  map[solana.Signature]string
 	TransactionMetaErrMissing bool
 	TransactionMetaMissing    bool
@@ -235,6 +237,8 @@ func (f *FakeRPC) dispatch(req request) (any, *rpcError) {
 		return f.Slot, nil
 	case "getBlockHeight":
 		return f.BlockHeight, nil
+	case "getEpochInfo":
+		return map[string]any{"absoluteSlot": f.Slot, "blockHeight": f.BlockHeight}, nil
 	case "getBlockTime":
 		return time.Now().Unix(), nil
 	case "getHealth":
@@ -370,7 +374,9 @@ func (f *FakeRPC) getSignatureStatuses(params []json.RawMessage) (any, *rpcError
 		})
 	}
 
-	return map[string]any{"context": f.context(), "value": values}, nil
+	context := map[string]any{"slot": cmp.Or(f.StatusSlot, f.Slot)}
+
+	return map[string]any{"context": context, "value": values}, nil
 }
 
 func (f *FakeRPC) getTransaction(params []json.RawMessage) (any, *rpcError) {
@@ -436,7 +442,7 @@ func (f *FakeRPC) sendTransaction(params []json.RawMessage) (any, *rpcError) {
 
 	f.sent = append(f.sent, transaction)
 	if !f.Unconfirmed {
-		f.Statuses[transaction.Signatures[0]] = "confirmed"
+		f.Statuses[transaction.Signatures[0]] = cmp.Or(f.LandedStatus, "confirmed")
 	}
 
 	return transaction.Signatures[0].String(), nil
